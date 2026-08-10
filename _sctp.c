@@ -158,8 +158,9 @@ static PyMethodDef _sctp_methods[] =
 	{ NULL, NULL, 0, NULL }
 };
 
-// replacing oldschool CPython module init, with more recent routines
- 
+// Multi-phase initialization keeps the exception in per-module state and
+// explicitly declares free-threaded compatibility on CPython 3.13+.
+
 #if PY_MAJOR_VERSION >= 3
     
     #define Py23_PyLong_FromLong      PyLong_FromLong
@@ -177,25 +178,47 @@ static PyMethodDef _sctp_methods[] =
         return 0;
     }
 
+    static int _sctp_exec(PyObject *module) {
+        struct module_state *st = GETSTATE(module);
+        PyObject *error = PyErr_NewException("_sctp.Error", NULL, NULL);
+
+        if (error == NULL) {
+            return -1;
+        }
+
+        // Preserve the state invariant if the module is executed again.
+        Py_XDECREF(st->error);
+        st->error = error;
+        return 0;
+    }
+
+    static struct PyModuleDef_Slot module_slots[] = {
+            {Py_mod_exec, _sctp_exec},
+#if PY_VERSION_HEX >= 0x030D0000
+            {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+            {0, NULL}
+    };
+
     static struct PyModuleDef moduledef = {
             PyModuleDef_HEAD_INIT,
             "_sctp",
 	        "SCTP protocol low-level bindings",
             sizeof(struct module_state),
             _sctp_methods,
-            NULL,
+            module_slots,
             _sctp_traverse,
             _sctp_clear,
             NULL
     };
 
-    #define INITERROR return NULL
-
-    PyObject * PyInit__sctp(void)
+    PyMODINIT_FUNC PyInit__sctp(void)
+    {
+        return PyModuleDef_Init(&moduledef);
+    }
 
 #else
 
-    #define INITERROR return
     // adding some conversion for the CPython 2 API
     #define Py23_PyLong_FromLong      PyInt_FromLong
     #define Py23_PyLong_Check         PyInt_Check
@@ -206,13 +229,8 @@ static PyMethodDef _sctp_methods[] =
 
 #endif
 
+#if PY_MAJOR_VERSION < 3
 {
-#if PY_MAJOR_VERSION >= 3
-    
-    PyObject *module = PyModule_Create(&moduledef);
-    
-#else
-
     PyObject *module = Py_InitModule4(
         "_sctp",
         _sctp_methods,
@@ -220,46 +238,17 @@ static PyMethodDef _sctp_methods[] =
         0,
         PYTHON_API_VERSION);
 
-#endif
-
     if (module == NULL)
-        INITERROR;
+        return;
     struct module_state *st = GETSTATE(module);
 
     st->error = PyErr_NewException("_sctp.Error", NULL, NULL);
     if (st->error == NULL) {
         Py_DECREF(module);
-        INITERROR;
+        return;
     }
-
-#if PY_MAJOR_VERSION >= 3
-    
-        return module;
-    
-#endif
 }
-
-/*
-
-static PyModuleDef sctpmodule = {
-	PyModuleDef_HEAD_INIT,
-	"_sctp",
-	"SCTP protocol low-level bindings",
-	-1,
-	_sctpMethods,
-	NULL, NULL, NULL, NULL
-};
-
-PyMODINIT_FUNC PyInit__sctp(void)
-{
-	PyObject* m;
-	m = PyModule_Create(&sctpmodule);
-	if(m == NULL)
-		return NULL;
-	return m;
-};
-
-*/
+#endif
 
 typedef struct ktuple {
 	char* key;
@@ -274,7 +263,7 @@ typedef struct ktuple {
 #define MSG_EOF       SCTP_EOF
 #endif
 
-static ktuple _constants[] = 
+static const ktuple _constants[] =
 {
 	{"BINDX_ADD", SCTP_BINDX_ADD_ADDR},
 	{"BINDX_REMOVE", SCTP_BINDX_REM_ADDR},
