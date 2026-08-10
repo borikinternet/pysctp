@@ -1711,25 +1711,78 @@ static PyObject* sctp_send_msg(PyObject* dummy, PyObject* args)
 	return ret;
 }
 
-void interpret_sndrcvinfo(PyObject* dict, const struct sctp_sndrcvinfo* sinfo)
+static int set_dict_item(PyObject* dict, const char* key, PyObject* value)
 {
-	PyDict_SetItemString(dict, "stream", Py23_PyLong_FromLong(sinfo->sinfo_stream));
-	PyDict_SetItemString(dict, "ssn", Py23_PyLong_FromLong(sinfo->sinfo_ssn));
-	PyDict_SetItemString(dict, "flags", Py23_PyLong_FromLong(sinfo->sinfo_flags));
-	PyDict_SetItemString(dict, "ppid", Py23_PyLong_FromLong(sinfo->sinfo_ppid));
-	PyDict_SetItemString(dict, "context", Py23_PyLong_FromLong(sinfo->sinfo_context));
-	PyDict_SetItemString(dict, "timetolive", Py23_PyLong_FromLong(sinfo->sinfo_timetolive));
-	PyDict_SetItemString(dict, "tsn", Py23_PyLong_FromLong(sinfo->sinfo_tsn));
-	PyDict_SetItemString(dict, "cumtsn", Py23_PyLong_FromLong(sinfo->sinfo_cumtsn));
-	PyDict_SetItemString(dict, "assoc_id", Py23_PyLong_FromLong(sinfo->sinfo_assoc_id));
+	int result;
+
+	if (!value) {
+		return 0;
+	}
+
+	result = PyDict_SetItemString(dict, key, value);
+	Py_DECREF(value);
+	return result == 0;
 }
 
-void interpret_notification(PyObject* dict, const void *pnotif, int size)
+static int set_dict_long(PyObject* dict, const char* key, long value)
+{
+	return set_dict_item(dict, key, Py23_PyLong_FromLong(value));
+}
+
+static int notification_payload_bounds(const void* pnotif, int size,
+											 size_t base_size,
+											 const char** payload,
+											 Py_ssize_t* payload_size)
+{
+	const union sctp_notification* notif = pnotif;
+	size_t notification_size;
+
+	if (!pnotif || size < (int)sizeof(notif->sn_header)) {
+		PyErr_SetString(PyExc_ValueError, "SCTP notification is shorter than its header");
+		return 0;
+	}
+
+	notification_size = (size_t)notif->sn_header.sn_length;
+	if (size < 0 || notification_size < base_size ||
+				notification_size > (size_t)size) {
+		PyErr_SetString(PyExc_ValueError, "Invalid SCTP notification length");
+		return 0;
+	}
+
+	*payload = ((const char*)pnotif) + base_size;
+	*payload_size = (Py_ssize_t)(notification_size - base_size);
+	return 1;
+}
+
+int interpret_sndrcvinfo(PyObject* dict, const struct sctp_sndrcvinfo* sinfo)
+{
+	if (!set_dict_long(dict, "stream", sinfo->sinfo_stream) ||
+			!set_dict_long(dict, "ssn", sinfo->sinfo_ssn) ||
+			!set_dict_long(dict, "flags", sinfo->sinfo_flags) ||
+			!set_dict_long(dict, "ppid", sinfo->sinfo_ppid) ||
+			!set_dict_long(dict, "context", sinfo->sinfo_context) ||
+			!set_dict_long(dict, "timetolive", sinfo->sinfo_timetolive) ||
+			!set_dict_long(dict, "tsn", sinfo->sinfo_tsn) ||
+			!set_dict_long(dict, "cumtsn", sinfo->sinfo_cumtsn) ||
+			!set_dict_long(dict, "assoc_id", sinfo->sinfo_assoc_id)) {
+		return 0;
+	}
+	return 1;
+}
+
+int interpret_notification(PyObject* dict, const void *pnotif, int size)
 {
 	const union sctp_notification *notif = pnotif;
-	PyDict_SetItemString(dict, "type", Py23_PyLong_FromLong(notif->sn_header.sn_type));
-	PyDict_SetItemString(dict, "flags", Py23_PyLong_FromLong(notif->sn_header.sn_flags));
-	PyDict_SetItemString(dict, "length", Py23_PyLong_FromLong(notif->sn_header.sn_length));
+
+	if (!pnotif || size < (int)sizeof(notif->sn_header) ||
+			!set_dict_long(dict, "type", notif->sn_header.sn_type) ||
+			!set_dict_long(dict, "flags", notif->sn_header.sn_flags) ||
+			!set_dict_long(dict, "length", notif->sn_header.sn_length)) {
+		if (!PyErr_Occurred()) {
+			PyErr_SetString(PyExc_ValueError, "SCTP notification is shorter than its header");
+		}
+		return 0;
+	}
 
 	switch (notif->sn_header.sn_type) {
 	case SCTP_ASSOC_CHANGE:
@@ -1771,29 +1824,62 @@ void interpret_notification(PyObject* dict, const void *pnotif, int size)
 	case SCTP_SEND_FAILED:
 		{
 		const struct sctp_send_failed* n = &(notif->sn_send_failed);
-		const char* cdata = ((char*) notif) + sizeof(struct sctp_send_failed);
-		int ldata = size - sizeof(struct sctp_send_failed);
+		const char* cdata;
+		Py_ssize_t ldata;
+		PyObject* info;
+		PyObject* data_obj;
 
-		if (ldata >= 0) {
-			PyObject* info = PyDict_New();
-			interpret_sndrcvinfo(info, &(n->ssf_info));
-			PyDict_SetItemString(dict, "_info", info);
-			PyDict_SetItemString(dict, "error", Py23_PyLong_FromLong(n->ssf_error));
-			PyDict_SetItemString(dict, "assoc_id", Py23_PyLong_FromLong(n->ssf_assoc_id));
-			PyDict_SetItemString(dict, "data", PyUnicode_FromStringAndSize(cdata, ldata));
+		if (!notification_payload_bounds(pnotif, size,
+									 sizeof(struct sctp_send_failed), &cdata, &ldata)) {
+			return 0;
+		}
+
+		info = PyDict_New();
+		if (!info) {
+			return 0;
+		}
+		if (!interpret_sndrcvinfo(info, &(n->ssf_info))) {
+			Py_DECREF(info);
+			return 0;
+		}
+		if (!set_dict_item(dict, "_info", info) ||
+				!set_dict_long(dict, "error", n->ssf_error) ||
+				!set_dict_long(dict, "assoc_id", n->ssf_assoc_id)) {
+			return 0;
+		}
+
+		data_obj = PyBytes_FromStringAndSize(cdata, ldata);
+		if (!data_obj) {
+			return 0;
+		}
+		if (!set_dict_item(dict, "data", data_obj)) {
+			return 0;
 		}
 		}
 		break;
 	case SCTP_REMOTE_ERROR:
 		{
 		const struct sctp_remote_error* n = &(notif->sn_remote_error);
-		const char* cdata = ((char*) notif) + sizeof(struct sctp_remote_error);
-		int ldata = size - sizeof(struct sctp_remote_error);
-		
-		if (ldata >= 0) {
-			PyDict_SetItemString(dict, "error", Py23_PyLong_FromLong(n->sre_error));
-			PyDict_SetItemString(dict, "assoc_id", Py23_PyLong_FromLong(n->sre_assoc_id));
-			PyDict_SetItemString(dict, "data", PyUnicode_FromStringAndSize(cdata, ldata));
+		const char* cdata;
+		Py_ssize_t ldata;
+		PyObject* data_obj;
+
+		if (!notification_payload_bounds(pnotif, size,
+									 sizeof(struct sctp_remote_error), &cdata, &ldata)) {
+			return 0;
+		}
+
+		if (!set_dict_long(dict, "error", n->sre_error) ||
+				!set_dict_long(dict, "assoc_id", n->sre_assoc_id)) {
+			return 0;
+		}
+
+		data_obj = PyBytes_FromStringAndSize(cdata, ldata);
+		if (!data_obj) {
+			return 0;
+		}
+		if (!set_dict_item(dict, "data", data_obj)) {
+			return 0;
 		}
 		}
 		break;
@@ -1818,6 +1904,7 @@ void interpret_notification(PyObject* dict, const void *pnotif, int size)
 		}
 		break;
 	}
+	return 1;
 }
 
 static PyObject* sctp_recv_msg(PyObject* dummy, PyObject* args)
@@ -1839,8 +1926,12 @@ static PyObject* sctp_recv_msg(PyObject* dummy, PyObject* args)
 	PyObject* notification = PyDict_New();
 	PyObject* ret = 0;
 	PyObject* oaddr = 0;
+	if (!notification) {
+		return ret;
+	}
 	
 	if (! PyArg_ParseTuple(args, "in", &fd, &max_len)) {
+		Py_DECREF(notification);
 		return ret;
 	}
 
@@ -1864,10 +1955,18 @@ static PyObject* sctp_recv_msg(PyObject* dummy, PyObject* args)
 	}
 
 	if (flags & MSG_NOTIFICATION) {
-		interpret_notification(notification, msg, size);
+		if (!interpret_notification(notification, msg, size)) {
+			free(msg);
+			Py_DECREF(notification);
+			return ret;
+		}
 		size = -1;
 	} else {
-		interpret_sndrcvinfo(notification, &sinfo);
+		if (!interpret_sndrcvinfo(notification, &sinfo)) {
+			free(msg);
+			Py_DECREF(notification);
+			return ret;
+		}
 	}
 
 	if (from_sockaddr((struct sockaddr*) &sfrom, &family, &len, &port, cfrom, sizeof(cfrom))) {
